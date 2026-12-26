@@ -184,6 +184,26 @@
             box-shadow: 0 1px 0 #15803d;
         }
 
+        #mute-btn {
+            background-color: #334155;
+            border: 2px solid #475569;
+            box-shadow: 0 4px 0 #1e293b;
+        }
+
+        #mute-btn:active {
+            box-shadow: 0 1px 0 #1e293b;
+        }
+
+        #mute-btn.is-muted {
+            background-color: #7f1d1d;
+            border-color: #ef4444;
+            box-shadow: 0 4px 0 #450a0a;
+        }
+
+        #mute-btn.is-muted:active {
+            box-shadow: 0 1px 0 #450a0a;
+        }
+
         /* --- POP-UP STYLES --- */
         .popup {
             display: none;
@@ -340,6 +360,17 @@
                 flex: 1 1 auto;
                 min-width: 110px;
             }
+            #mute-btn {
+                order: 6;
+                padding: 5px 12px;
+                font-size: 15px;
+                line-height: 1;
+                flex: 0 0 auto;
+                min-width: 48px;
+            }
+            #mute-btn .btn-label {
+                display: none;
+            }
 
             .board-wrap {
                 order: 7;
@@ -390,6 +421,7 @@
             <div class="box box-score">Skor<span id="score">0</span></div>
             <div class="box combo-box" id="combo-box">Combo<span id="combo" class="combo-text">x2</span></div>
             <button id="pause-btn" type="button">Jeda (P)</button>
+            <button id="mute-btn" type="button" aria-label="Suara aktif" aria-pressed="false" title="Matikan / nyalakan suara (M)"><span id="mute-icon">🔊</span> <span class="btn-label" id="mute-label">Suara</span></button>
         </div>
 
         <div class="board-wrap">
@@ -409,6 +441,7 @@
                 ⬇️ / S : Soft Drop<br>
                 <strong>Spasi</strong> : Hard Drop<br>
                 <strong>P</strong> : Pause<br>
+                <strong>M</strong> : Suara On/Off<br>
                 <strong>R</strong> : Ulang (Game Over)
             </div>
         </div>
@@ -443,6 +476,9 @@
         const comboBoxEl = document.getElementById('combo-box');
         const comboEl = document.getElementById('combo');
         const pauseBtn = document.getElementById('pause-btn');
+        const muteBtn = document.getElementById('mute-btn');
+        const muteIcon = document.getElementById('mute-icon');
+        const muteLabel = document.getElementById('mute-label');
         const restartBtn = document.getElementById('restart-btn');
         const levelupPopup = document.getElementById('levelup-popup');
         const pausePopup = document.getElementById('pause-popup');
@@ -474,6 +510,22 @@
         const levelColors = ['#38bdf8', '#a855f7', '#f97316', '#ef4444', '#22c55e'];
 
         const STORAGE_KEY = 'tetrisHighScore';
+        const MUTE_KEY = 'tetrisMuted';
+
+        // Untuk memakai file audio milik sendiri:
+        // 1) Taruh file audio/levelup.mp3 dan/atau audio/gameover.mp3
+        // 2) Ubah enabled menjadi true
+        // Jika disabled atau file gagal dimuat, game otomatis memakai TTS generik (Web Speech API) + efek Web Audio.
+        const CUSTOM_AUDIO = {
+            enabled: false,
+            levelup: 'audio/levelup.mp3',
+            gameover: 'audio/gameover.mp3'
+        };
+
+        const POPUP_PHRASES = {
+            levelup: 'Hidup Jokowi!',
+            gameover: 'Hey antek-antek asing!'
+        };
 
         function loadHighScore() {
             try {
@@ -493,6 +545,22 @@
             }
         }
 
+        function loadMuteState() {
+            try {
+                return localStorage.getItem(MUTE_KEY) === '1';
+            } catch {
+                return false;
+            }
+        }
+
+        function saveMuteState(muted) {
+            try {
+                localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+            } catch {
+                // Abaikan jika storage tidak tersedia
+            }
+        }
+
         function createEmptyPlayfield() {
             return Array.from({ length: ROWS }, () => new Array(COLS).fill(0));
         }
@@ -507,6 +575,7 @@
         let dropTimer = 0;
         let gameOver = false;
         let isPaused = false;
+        let isMuted = loadMuteState();
 
         let score = 0;
         let level = 1;
@@ -519,9 +588,131 @@
         let animationTimer = 0;
         let levelupTimeout = null;
 
-        // Audio System
+        // Audio & Voice System
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         let audioCtx = null;
+        let activeCustomAudio = null;
+        let cachedVoice = null;
+
+        function updateMuteButton() {
+            muteIcon.innerText = isMuted ? '🔇' : '🔊';
+            muteLabel.innerText = isMuted ? 'Mati' : 'Suara';
+            muteBtn.classList.toggle('is-muted', isMuted);
+            muteBtn.setAttribute('aria-pressed', String(isMuted));
+            muteBtn.setAttribute('aria-label', isMuted ? 'Suara mati' : 'Suara aktif');
+        }
+
+        function stopVoice() {
+            if (activeCustomAudio) {
+                try {
+                    activeCustomAudio.pause();
+                    activeCustomAudio.currentTime = 0;
+                } catch {
+                    // Abaikan
+                }
+                activeCustomAudio = null;
+            }
+            if ('speechSynthesis' in window) {
+                try {
+                    window.speechSynthesis.cancel();
+                } catch {
+                    // Abaikan
+                }
+            }
+        }
+
+        function toggleMute() {
+            isMuted = !isMuted;
+            saveMuteState(isMuted);
+            updateMuteButton();
+            if (isMuted) {
+                stopVoice();
+            } else {
+                unlockAudio();
+                playSound('move');
+            }
+        }
+
+        function pickIndonesianVoice() {
+            if (!('speechSynthesis' in window)) return null;
+            try {
+                const voices = window.speechSynthesis.getVoices();
+                if (!voices || voices.length === 0) return null;
+                const idVoices = voices.filter(v => v.lang && v.lang.toLowerCase().startsWith('id'));
+                if (idVoices.length > 0) {
+                    cachedVoice = idVoices[0];
+                    return cachedVoice;
+                }
+            } catch {
+                // Abaikan
+            }
+            return null;
+        }
+
+        if ('speechSynthesis' in window) {
+            pickIndonesianVoice();
+            window.speechSynthesis.onvoiceschanged = () => {
+                pickIndonesianVoice();
+            };
+        }
+
+        function speakPopupPhrase(type) {
+            if (isMuted || !('speechSynthesis' in window)) return;
+            const text = POPUP_PHRASES[type];
+            if (!text) return;
+
+            try {
+                window.speechSynthesis.cancel();
+                const utter = new SpeechSynthesisUtterance(text);
+                utter.lang = 'id-ID';
+                // Gaya pengumuman generik bernada tegas (bukan tiruan suara figur publik)
+                utter.pitch = 0.72;
+                utter.rate = 0.92;
+                utter.volume = 1;
+                const voice = cachedVoice || pickIndonesianVoice();
+                if (voice) utter.voice = voice;
+                window.speechSynthesis.speak(utter);
+            } catch {
+                // Abaikan jika speechSynthesis dibatasi browser
+            }
+        }
+
+        function playPopupCue(type) {
+            if (isMuted) return;
+            stopVoice();
+            playSound(type);
+
+            if (CUSTOM_AUDIO.enabled && CUSTOM_AUDIO[type]) {
+                try {
+                    const audio = new Audio(CUSTOM_AUDIO[type]);
+                    activeCustomAudio = audio;
+                    audio.volume = 1;
+                    audio.addEventListener('error', () => {
+                        if (activeCustomAudio === audio) {
+                            activeCustomAudio = null;
+                            speakPopupPhrase(type);
+                        }
+                    }, { once: true });
+                    audio.addEventListener('ended', () => {
+                        if (activeCustomAudio === audio) activeCustomAudio = null;
+                    }, { once: true });
+                    const playPromise = audio.play();
+                    if (playPromise && typeof playPromise.catch === 'function') {
+                        playPromise.catch(() => {
+                            if (activeCustomAudio === audio) {
+                                activeCustomAudio = null;
+                                speakPopupPhrase(type);
+                            }
+                        });
+                    }
+                    return;
+                } catch {
+                    activeCustomAudio = null;
+                }
+            }
+
+            speakPopupPhrase(type);
+        }
 
         function unlockAudio() {
             if (!AudioContextClass) return;
@@ -533,42 +724,41 @@
             }
         }
 
+        function playTone(type, freqStart, freqEnd, startOffset, duration, volume) {
+            const osc = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            osc.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            const t0 = audioCtx.currentTime + startOffset;
+            osc.type = type;
+            osc.frequency.setValueAtTime(freqStart, t0);
+            if (freqEnd !== freqStart) {
+                osc.frequency.exponentialRampToValueAtTime(freqEnd, t0 + duration);
+            }
+            gainNode.gain.setValueAtTime(volume, t0);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, t0 + duration);
+            osc.start(t0);
+            osc.stop(t0 + duration);
+        }
+
         function playSound(type) {
+            if (isMuted) return;
             unlockAudio();
             if (!audioCtx || audioCtx.state !== 'running') return;
 
             try {
-                const osc = audioCtx.createOscillator();
-                const gainNode = audioCtx.createGain();
-                osc.connect(gainNode);
-                gainNode.connect(audioCtx.destination);
-
-                const now = audioCtx.currentTime;
-
                 if (type === 'move') {
-                    osc.type = 'sine';
-                    osc.frequency.setValueAtTime(400, now);
-                    osc.frequency.exponentialRampToValueAtTime(600, now + 0.05);
-                    gainNode.gain.setValueAtTime(0.08, now);
-                    gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-                    osc.start(now);
-                    osc.stop(now + 0.05);
+                    playTone('sine', 400, 600, 0, 0.05, 0.08);
                 } else if (type === 'rotate') {
-                    osc.type = 'square';
-                    osc.frequency.setValueAtTime(750, now);
-                    gainNode.gain.setValueAtTime(0.04, now);
-                    gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-                    osc.start(now);
-                    osc.stop(now + 0.08);
+                    playTone('square', 750, 750, 0, 0.08, 0.04);
                 } else if (type === 'drop') {
-                    osc.type = 'triangle';
-                    osc.frequency.setValueAtTime(150, now);
-                    osc.frequency.exponentialRampToValueAtTime(50, now + 0.1);
-                    gainNode.gain.setValueAtTime(0.18, now);
-                    gainNode.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
-                    osc.start(now);
-                    osc.stop(now + 0.1);
+                    playTone('triangle', 150, 50, 0, 0.1, 0.18);
                 } else if (type === 'clear') {
+                    const osc = audioCtx.createOscillator();
+                    const gainNode = audioCtx.createGain();
+                    osc.connect(gainNode);
+                    gainNode.connect(audioCtx.destination);
+                    const now = audioCtx.currentTime;
                     osc.type = 'sine';
                     osc.frequency.setValueAtTime(600, now);
                     osc.frequency.setValueAtTime(800, now + 0.1);
@@ -577,11 +767,23 @@
                     gainNode.gain.linearRampToValueAtTime(0, now + 0.38);
                     osc.start(now);
                     osc.stop(now + 0.38);
+                } else if (type === 'levelup') {
+                    // Fanfare singkat naik level
+                    playTone('triangle', 523.25, 523.25, 0, 0.12, 0.14);
+                    playTone('triangle', 659.25, 659.25, 0.11, 0.12, 0.14);
+                    playTone('triangle', 783.99, 783.99, 0.22, 0.16, 0.16);
+                    playTone('triangle', 1046.5, 1046.5, 0.36, 0.3, 0.18);
+                } else if (type === 'gameover') {
+                    // Efek dramatis turun nada
+                    playTone('sawtooth', 260, 190, 0, 0.2, 0.09);
+                    playTone('sawtooth', 180, 95, 0.18, 0.42, 0.1);
                 }
             } catch {
                 // Abaikan error pemutaran suara
             }
         }
+
+        updateMuteButton();
 
         function getDropInterval(currentLevel) {
             // Setara dengan ritme asli 60fps: (36 - (level - 1) * 3) frame, minimum 50ms
@@ -773,6 +975,7 @@
                 if (level > oldLevel) {
                     applyLevelTheme(level);
                     levelupPopup.style.display = 'block';
+                    playPopupCue('levelup');
                     clearTimeout(levelupTimeout);
                     levelupTimeout = setTimeout(() => {
                         levelupPopup.style.display = 'none';
@@ -865,9 +1068,11 @@
                 ? `Skor Akhir: ${score} (Rekor Baru!)`
                 : `Skor Akhir: ${score} | Level: ${level}`;
             gameoverPopup.style.display = 'block';
+            playPopupCue('gameover');
         }
 
         function resetGame() {
+            stopVoice();
             clearTimeout(levelupTimeout);
             levelupPopup.style.display = 'none';
             pausePopup.style.display = 'none';
@@ -907,6 +1112,7 @@
 
             if (isPaused) {
                 stopLoop();
+                stopVoice();
                 renderBoard();
                 context.fillStyle = 'rgba(0, 0, 0, 0.7)';
                 context.fillRect(0, 0, canvas.width, canvas.height);
@@ -1020,6 +1226,11 @@
             e.currentTarget.blur();
         });
 
+        muteBtn.addEventListener('click', (e) => {
+            toggleMute();
+            e.currentTarget.blur();
+        });
+
         restartBtn.addEventListener('click', (e) => {
             unlockAudio();
             resetGame();
@@ -1031,6 +1242,11 @@
 
             if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' '].includes(key)) {
                 e.preventDefault();
+            }
+
+            if (key === 'm') {
+                if (!e.repeat) toggleMute();
+                return;
             }
 
             if (gameOver) {
